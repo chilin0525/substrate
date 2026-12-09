@@ -175,11 +175,11 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 		if fidelity < minFidelity || fidelity < bestFidelity {
 			continue
 		}
-		booking, ok := bookingFor(constraints.Limits, rt.GetActorOverhead())
+		want, ok := bookingFor(constraints.Limits, rt.GetActorOverhead())
 		if !ok {
 			continue
 		}
-		cand, ok := checkRoom(worker, booking)
+		cand, ok := checkRoom(worker, want)
 		if !ok {
 			continue
 		}
@@ -212,8 +212,8 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 	}
 	// Computing Booking once on the picked worker avoids storing it on every
 	// candidate in the loop.
-	booking, _ := Booking(picked, constraints)
-	return Placement{Worker: picked, Fidelity: bestFidelity, Booking: booking}, nil
+	placed, _ := Booking(picked, constraints)
+	return Placement{Worker: picked, Fidelity: bestFidelity, Booking: placed}, nil
 }
 
 // doesNotFit reports whether at least one registered worker meets constraints,
@@ -242,7 +242,7 @@ func doesNotFit(workers []*ateapi.Worker, constraints Constraints) bool {
 		eligible = true
 		// The worker meets the constraints. If the actor fits its whole
 		// capacity, it may fit once the worker frees room or becomes ACTIVE.
-		if booking, ok := bookingFor(constraints.Limits, rt.GetActorOverhead()); ok && fitsEmpty(worker, booking) {
+		if want, ok := bookingFor(constraints.Limits, rt.GetActorOverhead()); ok && fitsEmpty(worker, want) {
 			return false
 		}
 	}
@@ -363,11 +363,12 @@ func (s *scheduler) Applies(worker *ateapi.Worker, constraints Constraints) bool
 // this size. A dimension the worker does not report is unconstrained, so
 // placement is never blocked by missing data.
 func (s *scheduler) HasRoom(worker *ateapi.Worker, constraints Constraints) bool {
-	booking, ok := Booking(worker, constraints)
+	overhead := constraints.SnapshotRuntime.WorkerRuntimeFor(worker.GetStatus()).GetActorOverhead()
+	want, ok := bookingFor(constraints.Limits, overhead)
 	if !ok {
 		return false
 	}
-	_, ok = checkRoom(worker, booking)
+	_, ok = checkRoom(worker, want)
 	return ok
 }
 
@@ -376,23 +377,40 @@ func (s *scheduler) HasRoom(worker *ateapi.Worker, constraints Constraints) bool
 // false when that doesn't fit in an int64, and the actor doesn't fit on the worker.
 func Booking(worker *ateapi.Worker, constraints Constraints) (*ateapi.Resources, bool) {
 	overhead := constraints.SnapshotRuntime.WorkerRuntimeFor(worker.GetStatus()).GetActorOverhead()
-	return bookingFor(constraints.Limits, overhead)
+	if overhead == nil {
+		return constraints.Limits, true
+	}
+	want, ok := bookingFor(constraints.Limits, overhead)
+	if !ok {
+		return nil, false
+	}
+	return &ateapi.Resources{CpuMillicores: want.cpu, MemoryBytes: want.mem}, true
 }
 
-func bookingFor(limits *ateapi.Resources, overhead *ateapi.RuntimeOverhead) (*ateapi.Resources, bool) {
+// booking is what an actor takes from a worker's capacity
+type booking struct {
+	cpu, mem int64
+}
+
+func bookingFor(limits *ateapi.Resources, overhead *ateapi.RuntimeOverhead) (booking, bool) {
 	if overhead == nil {
-		return limits, true
+		return booking{cpu: limits.GetCpuMillicores(), mem: limits.GetMemoryBytes()}, true
 	}
 	limit := limits.GetMemoryBytes()
 	scaled, ok := perGiB(limit, overhead.GetMemoryBytesPerGib())
 	if !ok {
-		return nil, false
+		return booking{}, false
 	}
 	memory, ok := sum(limit, overhead.GetMemoryBytes(), scaled)
 	if !ok {
-		return nil, false
+		return booking{}, false
 	}
-	return &ateapi.Resources{CpuMillicores: limits.GetCpuMillicores(), MemoryBytes: memory}, true
+	return booking{cpu: limits.GetCpuMillicores(), mem: memory}, true
+}
+
+// fits reports whether free leaves room for want in every dimension.
+func fits(free *ateapi.Resources, want booking) bool {
+	return free.GetCpuMillicores() >= want.cpu && free.GetMemoryBytes() >= want.mem
 }
 
 // perGiB scales rate bytes per GiB to n bytes, and reports false on overflow.
@@ -423,11 +441,11 @@ func sum(vs ...int64) (int64, bool) {
 
 // fitsEmpty reports whether want fits the worker's whole capacity. It ignores
 // the actor count, which limits how many actors fit and not how large one is.
-func fitsEmpty(worker *ateapi.Worker, want *ateapi.Resources) bool {
-	return resources.Covers(resources.Free(worker.GetStatus().GetCapacity(), nil), want)
+func fitsEmpty(worker *ateapi.Worker, want booking) bool {
+	return fits(resources.Free(worker.GetStatus().GetCapacity(), nil), want)
 }
 
-func checkRoom(worker *ateapi.Worker, want *ateapi.Resources) (candidate, bool) {
+func checkRoom(worker *ateapi.Worker, want booking) (candidate, bool) {
 	capacity := worker.GetStatus().GetCapacity()
 	used := worker.GetStatus().GetAllocated()
 
@@ -437,10 +455,10 @@ func checkRoom(worker *ateapi.Worker, want *ateapi.Resources) (candidate, bool) 
 		return candidate{}, false
 	}
 
-	if want.GetCpuMillicores() == 0 && want.GetMemoryBytes() == 0 {
+	if want.cpu == 0 && want.mem == 0 {
 		return candidate{worker: worker, resUtil: -1}, true
 	}
-	if !resources.Covers(resources.Free(capacity, used), want) {
+	if !fits(resources.Free(capacity, used), want) {
 		return candidate{}, false
 	}
 	resUtil := utilization(capacity, used)
