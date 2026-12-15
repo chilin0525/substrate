@@ -244,3 +244,18 @@ func TestStreamReaderEmptyDataReturnsEOF(t *testing.T) {
 		})
 	}
 }
+
+// A teardown closes the connection. Read then returns the RPC error, so the
+// caller can tell the cut from the end of the output.
+func TestStreamReaderClosedConnectionReturnsError(t *testing.T) {
+	ac := serveFakeAgent(t, map[string]ttrpc.Method{})
+	if err := ac.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for _, stderr := range []bool{false, true} {
+		_, err := NewStdioReader(t.Context(), ac, "c_main", "c_main", stderr).Read(make([]byte, 16))
+		if !errors.Is(err, ttrpc.ErrClosed) {
+			t.Errorf("stderr=%t: Read error = %v, want ttrpc.ErrClosed", stderr, err)
+		}
+	}
+}

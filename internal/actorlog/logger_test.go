@@ -18,12 +18,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 
 	"go.opentelemetry.io/otel/trace"
@@ -364,6 +366,7 @@ func TestWrapContainerLogs_LongLines(t *testing.T) {
 		want  []string
 		field string
 		more  []int // indexes of non-final chunks
+		err   error // ends the input in place of io.EOF
 	}
 	tests := []testCase{
 		{
@@ -413,6 +416,20 @@ func TestWrapContainerLogs_LongLines(t *testing.T) {
 			want:  []string{longJSON[:lineLimit], longJSON[lineLimit:]},
 			more:  []int{0},
 		},
+		{
+			name:  "line cut by a read error is a partial chunk",
+			input: "whole\ncut",
+			want:  []string{"whole", "cut"},
+			more:  []int{1},
+			err:   errors.New("connection closed"),
+		},
+		{
+			name:  "JSON cut by a read error is logged as text",
+			input: cappedJSON,
+			want:  []string{cappedJSON},
+			more:  []int{0},
+			err:   errors.New("connection closed"),
+		},
 	}
 	for _, text := range []string{"é", "界", "😀"} {
 		for offset := 1; offset < len(text); offset++ {
@@ -432,7 +449,11 @@ func TestWrapContainerLogs_LongLines(t *testing.T) {
 			}
 			var buf bytes.Buffer
 			al := NewActorLogger(&buf, false)
-			al.WrapContainerLogs(strings.NewReader(tt.input), testAttribution, testContainer, "")
+			var r io.Reader = strings.NewReader(tt.input)
+			if tt.err != nil {
+				r = io.MultiReader(r, iotest.ErrReader(tt.err))
+			}
+			al.WrapContainerLogs(r, testAttribution, testContainer, "")
 
 			var got []string
 			for i, rec := range bytes.Split(bytes.TrimSuffix(buf.Bytes(), []byte("\n")), []byte("\n")) {

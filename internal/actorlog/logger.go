@@ -126,6 +126,8 @@ const maxLineBytes = 32 << 10
 // WrapContainerLogs reads log lines from r, parses them, and logs them in a unified
 // structured format. containerName is added as the ate.actor.container.name label.
 // stream is stdout or stderr, or empty when the two share a pipe.
+// If r fails with an error other than io.EOF, the rest of the line is logged
+// as text with ate.log.partial set.
 func (al *ActorLogger) WrapContainerLogs(r io.Reader, a resources.ActorAttribution, containerName, stream string) {
 	rdr := bufio.NewReader(r)
 	var line []byte
@@ -158,7 +160,8 @@ func (al *ActorLogger) WrapContainerLogs(r io.Reader, a resources.ActorAttributi
 		end := err != nil && !errors.Is(err, bufio.ErrBufferFull)
 		if eol || end {
 			if len(line) > 0 {
-				al.logLine(line, a, containerName, stream, !split, false)
+				cut := !eol && !errors.Is(err, io.EOF)
+				al.logLine(line, a, containerName, stream, !split && !cut, cut)
 			}
 			line, split = line[:0], false
 		}
